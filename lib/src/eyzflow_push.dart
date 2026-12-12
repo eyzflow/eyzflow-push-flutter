@@ -15,6 +15,9 @@ import 'notifier.dart';
 /// Called for every tap on an EYZFlow notification. When the app passes one,
 /// the package does not open the link itself: call
 /// [EYZFlowPush.openLink] for the default behaviour.
+///
+/// The tap that started the app reaches it after [EYZFlowPush.init] has
+/// returned, so [EYZFlowPush.instance] is set by then.
 typedef EYZFlowPushOpenHandler = FutureOr<void> Function(EYZFlowPushOpen open);
 
 /// Called for errors in work the app did not call directly (registering a
@@ -45,6 +48,7 @@ class EYZFlowPush {
     EYZFlowPushErrorHandler? onError,
     String? Function()? locale,
     String? platform,
+    bool openLinksByDefault = true,
   }) : _accessToken = accessToken,
        _api = api,
        _messaging = messaging,
@@ -53,11 +57,22 @@ class EYZFlowPush {
        _onOpen = onOpen,
        _onError = onError,
        _locale = locale,
+       _openLinksByDefault = openLinksByDefault,
        platform = platform ?? _platformName() {
     _opens = StreamController<EYZFlowPushOpen>.broadcast(onListen: _flushOpens);
   }
 
   static EYZFlowPush? _instance;
+
+  /// Set once the tap that started this process has been routed, so a
+  /// second [init] does not route it again: the local notifications plugin
+  /// keeps returning the same launch details for the whole process.
+  static bool _launchRouted = false;
+
+  /// Forgets that the launch tap was routed. For tests, which run many
+  /// set-ups in one process.
+  @visibleForTesting
+  static void debugResetLaunch() => _launchRouted = false;
 
   /// The object [init] made.
   static EYZFlowPush get instance =>
@@ -72,7 +87,8 @@ class EYZFlowPush {
   ///   is called before every request, so it may refresh the token.
   /// - [deviceId] replaces the stored `eyzflow.deviceId`; pass the id your
   ///   app already sends to EYZFlow, if it has its own.
-  /// - [onOpen] handles taps; without it the package opens the link.
+  /// - [onOpen] handles taps; without it the package opens the link, unless
+  ///   [openLinksByDefault] is false (for apps that route taps from [opens]).
   /// - [locale] gives the language notifications should be in (`de`); without
   ///   it EYZFlow uses the viewer's profile language.
   static Future<EYZFlowPush> init({
@@ -86,6 +102,7 @@ class EYZFlowPush {
         const EYZFlowPushAndroidChannel(),
     String? Function()? locale,
     http.Client? httpClient,
+    bool openLinksByDefault = true,
   }) async {
     await _instance?.dispose();
     _instance = null;
@@ -109,9 +126,29 @@ class EYZFlowPush {
       onOpen: onOpen,
       onError: onError,
       locale: locale,
+      openLinksByDefault: openLinksByDefault,
     );
-    await push.start();
-    return _instance = push;
+    return install(push);
+  }
+
+  /// Makes [push] the [instance] and starts it. The instance is set before
+  /// [start], so tap handlers can use it; if [start] fails it is disposed
+  /// and [instance] is cleared again. [init] calls it.
+  @visibleForTesting
+  static Future<EYZFlowPush> install(EYZFlowPush push) async {
+    final previous = _instance;
+    if (previous != null && !identical(previous, push)) {
+      await previous.dispose();
+    }
+    _instance = push;
+    try {
+      await push.start();
+    } on Object {
+      if (identical(_instance, push)) _instance = null;
+      await push.dispose();
+      rethrow;
+    }
+    return push;
   }
 
   final String storefrontId;
@@ -127,6 +164,7 @@ class EYZFlowPush {
   final EYZFlowPushOpenHandler? _onOpen;
   final EYZFlowPushErrorHandler? _onError;
   final String? Function()? _locale;
+  final bool _openLinksByDefault;
 
   late final StreamController<EYZFlowPushOpen> _opens;
   final _errors = StreamController<EYZFlowPushException>.broadcast();
@@ -153,6 +191,10 @@ class EYZFlowPush {
   /// Taps on EYZFlow notifications. A tap that happens before anything
   /// listens (the one that started the app) is kept until the first
   /// listener.
+  ///
+  /// Listening does not stop the default tap behaviour: without `onOpen` the
+  /// package still opens the link. An app that routes taps from this stream
+  /// passes `openLinksByDefault: false` to [init].
   Stream<EYZFlowPushOpen> get opens => _opens.stream;
 
   /// Errors from background work: a rotated token that could not be
@@ -186,11 +228,13 @@ class EYZFlowPush {
       ..add(_messaging.onForegroundMessage.listen(_showForeground))
       ..add(_messaging.onTokenRefresh.listen(_onTokenRefresh));
 
-    final launch = await _messaging.initialMessage();
-    if (launch != null) _handleOpen(launch, EYZFlowPushOpenSource.launch);
-    final localLaunch = await _notifier?.launchMessage();
-    if (localLaunch != null) {
-      _handleOpen(localLaunch, EYZFlowPushOpenSource.launch);
+    if (!_launchRouted) {
+      final launch = await _messaging.initialMessage();
+      if (launch != null) _handleOpen(launch, EYZFlowPushOpenSource.launch);
+      final localLaunch = await _notifier?.launchMessage();
+      if (localLaunch != null) {
+        _handleOpen(localLaunch, EYZFlowPushOpenSource.launch);
+      }
     }
 
     if (_enabled) unawaited(_resync());
@@ -388,7 +432,19 @@ class EYZFlowPush {
     } else if (!_opens.isClosed) {
       _pendingOpens.add(open);
     }
-    unawaited(_route(open));
+    if (source == EYZFlowPushOpenSource.launch) {
+      // The launch tap comes during start(), inside init(). Route it on a
+      // later turn of the event loop, after init() has returned to the app,
+      // so the handler can use EYZFlowPush.instance and what init's caller
+      // set up next.
+      Timer.run(() {
+        if (_disposed) return;
+        _launchRouted = true;
+        unawaited(_route(open));
+      });
+    } else {
+      unawaited(_route(open));
+    }
   }
 
   Future<void> _route(EYZFlowPushOpen open) async {
@@ -396,7 +452,7 @@ class EYZFlowPush {
       final handler = _onOpen;
       if (handler != null) {
         await handler(open);
-      } else {
+      } else if (_openLinksByDefault) {
         await openLink(open.link);
       }
     } on Object catch (error) {

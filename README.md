@@ -22,8 +22,10 @@ no request.
 - Flutter 3.44 or later, Dart 3.12 or later.
 - Android 7.0 (API 24) or later; the app compiles against SDK 37 and enables
   core library desugaring (see Android setup).
-- iOS: the minimum version `firebase_messaging` sets, and a real device for
-  push (the simulator gets no APNs token).
+- iOS: the minimum version `firebase_messaging` sets. Simulators get an APNs
+  token only on Apple silicon or T2 Macs with macOS 13 or later, Xcode 14 or
+  later and an iOS 16 or later runtime; a real device is still the reliable
+  test for delivery.
 - A Firebase project for the storefront, connected in the EYZFlow dashboard.
 
 ## Install
@@ -199,25 +201,50 @@ A tap on an EYZFlow notification gives an `EYZFlowPushOpen`: `campaignId`,
 none), the raw `data`, and where it came from (`launch`, `background`,
 `foreground`).
 
-Without `onOpen`, the package opens the link: https links in the app that
-claims them or the browser, deep links through the platform. With `onOpen`,
-your app decides:
+Each tap has one owner:
+
+1. `onOpen`, when you pass one;
+2. otherwise the package, which opens the link: https links in the app that
+   claims them or the browser, deep links through the platform;
+3. nobody, when you pass `openLinksByDefault: false`: route taps from the
+   `opens` stream yourself.
+
+With `onOpen`, your app decides:
 
 ```dart
 await EYZFlowPush.init(
   storefrontId: storefrontId,
   accessToken: tokenProvider,
   onOpen: (open) async {
-    if (!await router.tryOpen(open.link)) {
+    if (!await appRouter.tryOpen(open.link)) {
       await EYZFlowPush.instance.openLink(open.link); // the default
     }
   },
 );
 ```
 
+The tap that started the app reaches `onOpen` after `init` has returned, so
+`EYZFlowPush.instance` is set. It comes on the next turn of the event loop,
+which can be before `runApp` has built your router. If your router is built
+later, route taps from the stream instead.
+
 `EYZFlowPush.instance.opens` is a stream of the same taps. The tap that started
 the app is kept until the first listener, so a listener added after `init`
-still gets it. Each message is delivered once, whichever route reported it.
+still gets it. Listening does not turn off the default: an app that routes
+from the stream passes `openLinksByDefault: false`, or each tap is handled
+twice.
+
+```dart
+final push = await EYZFlowPush.init(
+  storefrontId: storefrontId,
+  accessToken: tokenProvider,
+  openLinksByDefault: false,
+);
+push.opens.listen((open) => appRouter.go(open.link));
+```
+
+Each message is delivered once, whichever route reported it, and the tap that
+started the app is routed once per process, even if you call `init` again.
 
 ## API reference
 
@@ -231,6 +258,7 @@ still gets it. Each message is delivered once, whichever route reported it.
 | `apiBaseUrl` | Default `https://api.eyzflow.com`. |
 | `deviceId` | Your own device id. Default: `eyzflow.deviceId` in shared preferences, the id the EYZFlow Flutter player uses, created as a UUID v4 when missing. |
 | `onOpen` | Tap handler. Without it the link opens. |
+| `openLinksByDefault` | Default `true`. `false`: without `onOpen`, nothing opens the link; route taps from `opens`. |
 | `onError` | Errors from background work (rotated token, start-up). Also on `errors`. |
 | `androidChannel` | `EYZFlowPushAndroidChannel(id, name, description, icon)`. Default id `eyzflow_push`, name "News and offers", icon `@mipmap/ic_launcher`. |
 | `locale` | `String? Function()`: the language for notifications (`de`). Default: the viewer's profile language. |
@@ -275,8 +303,13 @@ The package never logs access tokens, FCM tokens or request bodies.
 
 - **`Firebase is not set up` / `No Firebase App`**: the config files are
   missing, or `Firebase.initializeApp(options: ...)` was not called first.
-- **`token_unavailable` on iOS**: run on a device, with the Push
-  Notifications capability and the APNs key uploaded to Firebase.
+- **`token_unavailable` on iOS**: check the Push Notifications capability
+  and the APNs key uploaded to Firebase. On a simulator, it needs an Apple
+  silicon or T2 Mac with macOS 13+, Xcode 14+ and an iOS 16+ runtime;
+  otherwise run on a device.
+- **A tap opens the link twice, or opens the browser over your own
+  routing**: you listen to `opens` without `onOpen`. Pass
+  `openLinksByDefault: false`.
 - **`push_not_configured`**: paste the service account JSON in the
   dashboard's Push settings for this storefront.
 - **`unauthorized`**: refresh the viewer's session and call again. The

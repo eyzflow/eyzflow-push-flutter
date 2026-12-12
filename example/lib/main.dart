@@ -83,6 +83,8 @@ class _PushPageState extends State<PushPage> {
           return token.isEmpty ? null : token;
         },
         onError: (error) => _say('Background: ${error.code}'),
+        // Taps are handled below, from the opens stream.
+        openLinksByDefault: false,
       );
     } on Object catch (error) {
       _say(

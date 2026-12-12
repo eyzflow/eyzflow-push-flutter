@@ -13,13 +13,17 @@ class FakeMessaging implements EYZFlowPushMessaging {
   EYZFlowPushMessage? launch;
   int permissionPrompts = 0;
   int deletedTokens = 0;
+  Object? prepareError;
 
   final refresh = StreamController<String>.broadcast(sync: true);
   final opened = StreamController<EYZFlowPushMessage>.broadcast(sync: true);
   final foreground = StreamController<EYZFlowPushMessage>.broadcast(sync: true);
 
   @override
-  Future<void> prepare() async {}
+  Future<void> prepare() async {
+    final error = prepareError;
+    if (error != null) throw error;
+  }
 
   @override
   Future<EYZFlowPushPermission> requestPermission() async {
@@ -68,6 +72,7 @@ class Harness {
   Harness({
     this.accessToken = 'viewer-token',
     this.onOpen,
+    this.openLinksByDefault = true,
     http.Response Function(http.Request request)? respond,
   }) : respond =
            respond ??
@@ -79,7 +84,8 @@ class Harness {
                  ));
 
   String? accessToken;
-  final EYZFlowPushOpenHandler? onOpen;
+  EYZFlowPushOpenHandler? onOpen;
+  final bool openLinksByDefault;
   final http.Response Function(http.Request request) respond;
   final requests = <http.Request>[];
   final messaging = FakeMessaging();
@@ -87,7 +93,7 @@ class Harness {
   final openedLinks = <Uri>[];
   final errors = <EYZFlowPushException>[];
 
-  Future<EYZFlowPush> build() async {
+  Future<EYZFlowPush> build({bool install = false}) async {
     final push = EYZFlowPush.custom(
       storefrontId: 'sf-1',
       accessToken: () async => accessToken,
@@ -110,7 +116,9 @@ class Harness {
       onError: errors.add,
       locale: () => 'de',
       platform: 'android',
+      openLinksByDefault: openLinksByDefault,
     );
+    if (install) return EYZFlowPush.install(push);
     await push.start();
     return push;
   }
@@ -124,7 +132,10 @@ Future<void> _settle() => Future<void>.delayed(Duration.zero);
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  setUp(() => SharedPreferences.setMockInitialValues({}));
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    EYZFlowPush.debugResetLaunch();
+  });
 
   group('enable', () {
     test('asks permission, gets the token and registers it', () async {
@@ -426,6 +437,117 @@ void main() {
       );
       await sub.cancel();
       await push.dispose();
+    });
+
+    test('openLinksByDefault false: the listener owns the tap', () async {
+      final h = Harness(openLinksByDefault: false);
+      final push = await h.build();
+      final opens = <EYZFlowPushOpen>[];
+      final sub = push.opens.listen(opens.add);
+
+      h.messaging.opened.add(message);
+      await _settle();
+
+      expect(opens.single.campaignId, 'c-1');
+      expect(h.openedLinks, isEmpty);
+      await sub.cancel();
+      await push.dispose();
+    });
+
+    test('a listener that opens the link itself opens it once', () async {
+      final h = Harness(openLinksByDefault: false);
+      final push = await h.build();
+      final sub = push.opens.listen((open) => push.openLink(open.link));
+
+      h.messaging.opened.add(message);
+      await _settle();
+
+      expect(h.openedLinks, hasLength(1));
+      await sub.cancel();
+      await push.dispose();
+    });
+
+    test(
+      'openLinksByDefault false: the launch tap goes to the stream only',
+      () async {
+        final h = Harness(openLinksByDefault: false);
+        h.messaging.launch = message;
+        final push = await h.build();
+
+        final open = await push.opens.first;
+        await _settle();
+        expect(open.source, EYZFlowPushOpenSource.launch);
+        expect(h.openedLinks, isEmpty);
+        await push.dispose();
+      },
+    );
+
+    test(
+      'the launch tap reaches onOpen after install, with the instance set',
+      () async {
+        final seen = <EYZFlowPush>[];
+        final h = Harness();
+        h.onOpen = (open) async {
+          seen.add(EYZFlowPush.instance);
+          await EYZFlowPush.instance.openLink(open.link);
+        };
+        h.messaging.launch = message;
+        final push = await h.build(install: true);
+        expect(seen, isEmpty, reason: 'not routed inside install');
+
+        await _settle();
+        expect(seen.single, same(push));
+        expect(
+          h.openedLinks.single.toString(),
+          'https://www.example.com/title/1',
+        );
+        await push.dispose();
+      },
+    );
+
+    test('install clears the instance when start fails', () async {
+      final h = Harness();
+      h.messaging.prepareError = StateError('no Firebase');
+
+      await expectLater(h.build(install: true), throwsStateError);
+      expect(() => EYZFlowPush.instance, throwsStateError);
+    });
+
+    test('a second set-up does not route the launch tap again', () async {
+      const local = EYZFlowPushMessage(
+        messageId: 'm-9',
+        data: {'campaign_id': 'c-9', 'link': 'myapp://title/9'},
+      );
+      final first = Harness();
+      first.notifier.launch = local;
+      final push1 = await first.build(install: true);
+      await _settle();
+      expect(first.openedLinks, hasLength(1));
+
+      final second = Harness();
+      second.notifier.launch = local;
+      final push2 = await second.build(install: true);
+      await _settle();
+      expect(second.openedLinks, isEmpty);
+      await push1.dispose();
+      await push2.dispose();
+    });
+
+    test('a launch tap without a message id is not routed twice', () async {
+      const local = EYZFlowPushMessage(
+        data: {'campaign_id': 'c-8', 'link': 'myapp://title/8'},
+      );
+      final first = Harness()..notifier.launch = local;
+      final push1 = await first.build(install: true);
+      await _settle();
+      final second = Harness()..notifier.launch = local;
+      final push2 = await second.build(install: true);
+      await _settle();
+
+      expect(first.openedLinks, hasLength(1));
+      expect(second.openedLinks, isEmpty);
+      await push1.dispose();
+      await push2.dispose();
     });
 
     test('with onOpen the app decides and the link is not opened', () async {

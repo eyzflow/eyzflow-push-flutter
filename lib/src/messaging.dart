@@ -98,7 +98,8 @@ class FirebasePushMessaging implements EYZFlowPushMessaging {
   Future<String?> getToken() async {
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
       // FCM needs the APNs token first; it may take a moment after the
-      // permission prompt, and never comes on a simulator without APNs.
+      // permission prompt. Simulators get one only on Apple silicon or T2
+      // Macs running macOS 13+ with an iOS 16+ runtime.
       for (var attempt = 0; attempt < 5; attempt++) {
         if (await _fm.getAPNSToken() != null) break;
         await Future<void>.delayed(const Duration(milliseconds: 600));

@@ -14,7 +14,11 @@ First version.
   shows them.
 - Taps from a cold start, from the background and on foreground notifications
   reach `onOpen` and the `opens` stream once each; without `onOpen` the link
-  opens.
+  opens, unless `openLinksByDefault: false` leaves taps to the `opens`
+  stream.
+- The tap that started the app reaches `onOpen` after `init` has returned
+  (`EYZFlowPush.instance` is set), and is routed once per process even when
+  `init` is called again.
 - Device id shared with the EYZFlow Flutter player (`eyzflow.deviceId` in
   shared preferences).
 - Pure Dart API client (`EYZFlowPushApi`) with an injectable `http.Client`.
