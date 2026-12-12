@@ -1,0 +1,25 @@
+include: package:flutter_lints/flutter.yaml
+
+linter:
+  rules:
+    always_declare_return_types: true
+    avoid_dynamic_calls: true
+    avoid_print: true
+    empty_constructor_bodies: true
+    one_member_abstracts: true
+    prefer_final_locals: true
+    unawaited_futures: true
+    # Private fields set from public named parameters read more plainly.
+    prefer_initializing_formals: false
+
+analyzer:
+  language:
+    strict-casts: true
+    strict-raw-types: true
+  errors:
+    missing_return: error
+    dead_code: info
+    todo: info
+  exclude:
+    - build/**
+    - example/build/**

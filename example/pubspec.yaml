@@ -1,0 +1,22 @@
+name: eyzflow_push_example
+description: "Example app for eyzflow_push: enable push for a signed-in viewer, answer the consent question, sign out, and see taps."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.12.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  eyzflow_push:
+    path: ../
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
