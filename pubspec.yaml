@@ -2,9 +2,9 @@ name: eyzflow_push
 description: >-
   EYZFlow storefront push notifications for Flutter apps on iOS and Android:
   registers the signed-in viewer's FCM token with EYZFlow, keeps the
-  marketing consent answer, shows notifications in the foreground and routes
-  taps to the app.
-version: 0.1.0
+  marketing consent answer, shows notifications in the foreground, routes
+  taps to the app and reports opens for campaign and journey revenue credit.
+version: 0.2.0
 homepage: https://github.com/eyzflow/eyzflow-push-flutter
 repository: https://github.com/eyzflow/eyzflow-push-flutter
 issue_tracker: https://github.com/eyzflow/eyzflow-push-flutter/issues

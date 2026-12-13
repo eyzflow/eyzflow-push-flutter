@@ -92,7 +92,8 @@ final class EYZFlowPushMessage {
   final String? body;
   final String? imageUrl;
 
-  /// The message's data; EYZFlow sends `campaign_id` and `link`.
+  /// The message's data. EYZFlow sends `campaign_id` (campaigns) or
+  /// `journey_id` and `journey_step_id` (journeys), and `link`.
   final Map<String, String> data;
 }
 
@@ -118,6 +119,8 @@ final class EYZFlowPushOpen {
     required this.data,
     required this.source,
     this.messageId,
+    this.journeyId,
+    this.journeyStepId,
   });
 
   /// Builds an open from a message's data. An empty `link` becomes null.
@@ -133,6 +136,8 @@ final class EYZFlowPushOpen {
 
     return EYZFlowPushOpen(
       campaignId: nonEmpty(data['campaign_id']),
+      journeyId: nonEmpty(data['journey_id']),
+      journeyStepId: nonEmpty(data['journey_step_id']),
       link: nonEmpty(data['link']),
       data: Map.unmodifiable(data),
       source: source,
@@ -140,8 +145,19 @@ final class EYZFlowPushOpen {
     );
   }
 
-  /// The campaign that sent the notification.
+  /// The campaign that sent the notification; null for journey pushes.
   final String? campaignId;
+
+  /// The journey that sent the notification; null for campaign pushes.
+  final String? journeyId;
+
+  /// The journey step that sent the notification, with [journeyId].
+  final String? journeyStepId;
+
+  /// Whether the push names its sender (a campaign, or a journey and its
+  /// step), so the open can be reported to EYZFlow.
+  bool get hasSender =>
+      campaignId != null || (journeyId != null && journeyStepId != null);
 
   /// An https URL or the app's own deep link; null when the campaign has none.
   final String? link;
@@ -155,6 +171,6 @@ final class EYZFlowPushOpen {
 
   @override
   String toString() =>
-      'EYZFlowPushOpen(campaignId: $campaignId, link: $link, '
-      'source: ${source.name})';
+      'EYZFlowPushOpen(campaignId: $campaignId, journeyId: $journeyId, '
+      'journeyStepId: $journeyStepId, link: $link, source: ${source.name})';
 }

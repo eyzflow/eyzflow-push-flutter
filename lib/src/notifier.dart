@@ -156,6 +156,7 @@ class LocalNotificationsNotifier implements EYZFlowPushNotifier {
     final seed =
         message.messageId ??
         message.data['campaign_id'] ??
+        message.data['journey_step_id'] ??
         DateTime.now().microsecondsSinceEpoch.toString();
     return seed.hashCode & 0x7fffffff;
   }

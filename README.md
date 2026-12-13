@@ -12,6 +12,8 @@ The package:
 - shows notifications that arrive while the app is open (Android: with the
   campaign image; iOS: the system shows them);
 - routes taps to your app, or opens the campaign link;
+- reports each opened notification to EYZFlow, so campaigns and journeys get
+  revenue credit;
 - removes the token when the viewer signs out or turns notifications off.
 
 It never registers anonymous visitors: without a viewer access token it makes
@@ -30,20 +32,25 @@ no request.
 
 ## Install
 
-Once published:
-
 ```sh
 flutter pub add eyzflow_push
 ```
 
-From git, until then:
+or in `pubspec.yaml`:
+
+```yaml
+dependencies:
+  eyzflow_push: ^0.2.0
+```
+
+From git, pinned to the release:
 
 ```yaml
 dependencies:
   eyzflow_push:
     git:
       url: https://github.com/eyzflow/eyzflow-push-flutter.git
-      ref: main
+      ref: v0.2.0
 ```
 
 ## Storefront setup
@@ -196,7 +203,8 @@ thrown so you can retry.
 
 ## Tap handling
 
-A tap on an EYZFlow notification gives an `EYZFlowPushOpen`: `campaignId`,
+A tap on an EYZFlow notification gives an `EYZFlowPushOpen`: `campaignId`
+for a campaign push, or `journeyId` and `journeyStepId` for a journey push,
 `link` (an https URL or your app's deep link, null when the campaign has
 none), the raw `data`, and where it came from (`launch`, `background`,
 `foreground`).
@@ -246,6 +254,25 @@ push.opens.listen((open) => appRouter.go(open.link));
 Each message is delivered once, whichever route reported it, and the tap that
 started the app is routed once per process, even if you call `init` again.
 
+## Opens and revenue
+
+Opens are reported automatically. When the viewer taps an EYZFlow
+notification, the package tells EYZFlow which campaign, or which journey and
+step, sent it (`POST .../push-opens`). EYZFlow then gives that campaign or
+journey revenue credit for what the viewer buys next. Your app does nothing for it, whichever route
+handles the tap (`onOpen`, the `opens` stream or the default link).
+
+- Each tap is reported once, and reporting never delays or blocks the tap:
+  the link opens even when EYZFlow cannot be reached.
+- A tap while nobody is signed in is kept on the device, also across
+  restarts, and sent once a viewer is signed in: at start-up, after
+  `enable`, when the app comes back to the foreground and on the next tap.
+  Call `EYZFlowPush.instance.reportPendingOpens()` right after sign-in to
+  send it at once. A kept open is dropped after 24 hours.
+- When EYZFlow cannot take it (no network, a server error), it is tried once
+  more a minute or more later, then dropped. These failures are logged in
+  debug builds, never thrown or sent to `onError`.
+
 ## API reference
 
 `EYZFlowPush.init({...})` sets up push and returns the instance (also
@@ -274,6 +301,7 @@ started the app is routed once per process, even if you call `init` again.
 | `disable()` | Removes this device's token from EYZFlow. |
 | `signOut()` | `disable()` plus deleting the FCM token. |
 | `openLink(String?)` | The default tap behaviour. |
+| `reportPendingOpens()` | Sends opens kept while nobody was signed in. Call it after sign-in; never throws. |
 | `opens` | Stream of `EYZFlowPushOpen`. |
 | `errors` | Stream of `EYZFlowPushException` from background work. |
 | `isEnabled` | Whether push is on for this device (kept across starts). |
@@ -294,7 +322,7 @@ Errors are `EYZFlowPushException` subclasses with a `code`:
 | `http` | Any other API error. |
 
 `EYZFlowPushApi` is the pure Dart client underneath (`config`,
-`registerFcmToken`, `setConsent`, `state`, `removeToken`), for apps that drive
+`registerFcmToken`, `setConsent`, `state`, `removeToken`, `reportOpen`), for apps that drive
 Firebase themselves.
 
 The package never logs access tokens, FCM tokens or request bodies.

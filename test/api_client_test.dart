@@ -352,4 +352,66 @@ void main() {
       'Bearer token-2',
     ]);
   });
+
+  group('opens (POST push-opens)', () {
+    test('a campaign open sends only the campaign id', () async {
+      final recorder = _Recorder((_) => http.Response('', 204));
+      await _api(
+        recorder,
+      ).reportOpen(campaignId: 'c-1', journeyId: 'j-1', journeyStepId: 's-1');
+      final request = recorder.requests.single;
+      expect(request.method, 'POST');
+      expect(
+        request.url.toString(),
+        'https://api.example.test/v1/content/storefront/sf-123/push-opens',
+      );
+      expect(request.headers['Authorization'], 'Bearer viewer-token');
+      expect(request.headers['x-device-id'], _device);
+      expect(request.headers['Content-Type'], startsWith('application/json'));
+      expect(_body(request), {'campaign_id': 'c-1'});
+    });
+
+    test('a journey open sends the journey and its step', () async {
+      final recorder = _Recorder((_) => http.Response('', 204));
+      await _api(recorder).reportOpen(journeyId: 'j-1', journeyStepId: 's-1');
+      expect(_body(recorder.requests.single), {
+        'journey_id': 'j-1',
+        'journey_step_id': 's-1',
+      });
+    });
+
+    test('without a full reference: no request', () async {
+      final recorder = _Recorder((_) => http.Response('', 204));
+      final api = _api(recorder);
+      expect(() => api.reportOpen(), throwsArgumentError);
+      expect(() => api.reportOpen(journeyId: 'j-1'), throwsArgumentError);
+      expect(() => api.reportOpen(campaignId: ''), throwsArgumentError);
+      expect(recorder.requests, isEmpty);
+    });
+
+    test('no access token: no request', () async {
+      final recorder = _Recorder((_) => http.Response('', 204));
+      await expectLater(
+        _api(recorder, token: null).reportOpen(campaignId: 'c-1'),
+        throwsA(isA<EYZFlowPushNotSignedInException>()),
+      );
+      expect(recorder.requests, isEmpty);
+    });
+
+    test('400 push_ref_required is parsed', () async {
+      final recorder = _Recorder(
+        (_) => _json({'code': 'push_ref_required', 'message': 'x'}, 400),
+      );
+      await expectLater(
+        _api(recorder).reportOpen(campaignId: 'c-1'),
+        throwsA(
+          isA<EYZFlowPushApiException>().having(
+            (e) => e.code,
+            'code',
+            'push_ref_required',
+          ),
+        ),
+      );
+    });
+  });
 }

@@ -41,6 +41,24 @@ void main() {
       expect(decoded.data, {'campaign_id': 'c-1', 'link': 'https://x.test/'});
     });
 
+    test('round-trips journey ids', () {
+      const message = EYZFlowPushMessage(
+        messageId: 'm-2',
+        data: {'journey_id': 'j-1', 'journey_step_id': 's-1'},
+      );
+      final decoded = LocalNotificationsNotifier.decodePayload(
+        LocalNotificationsNotifier.encodePayload(message),
+      )!;
+      final open = EYZFlowPushOpen.fromData(
+        decoded.data,
+        source: EYZFlowPushOpenSource.foreground,
+      );
+      expect(open.journeyId, 'j-1');
+      expect(open.journeyStepId, 's-1');
+      expect(open.campaignId, isNull);
+      expect(open.hasSender, isTrue);
+    });
+
     test('ignores payloads that are not ours', () {
       expect(LocalNotificationsNotifier.decodePayload(null), isNull);
       expect(LocalNotificationsNotifier.decodePayload('not json'), isNull);

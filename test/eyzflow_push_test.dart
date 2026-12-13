@@ -76,7 +76,7 @@ class Harness {
     http.Response Function(http.Request request)? respond,
   }) : respond =
            respond ??
-           ((request) => request.method == 'DELETE'
+           ((request) => request.method == 'DELETE' || request.method == 'POST'
                ? http.Response('', 204)
                : http.Response(
                    jsonEncode({'registered': true, 'marketing_opt_in': false}),
@@ -92,6 +92,10 @@ class Harness {
   final notifier = FakeNotifier();
   final openedLinks = <Uri>[];
   final errors = <EYZFlowPushException>[];
+  DateTime now = DateTime.utc(2026, 12, 13, 12);
+
+  List<http.Request> get opensSent =>
+      requests.where((r) => r.url.path.endsWith('/push-opens')).toList();
 
   Future<EYZFlowPush> build({bool install = false}) async {
     final push = EYZFlowPush.custom(
@@ -117,6 +121,7 @@ class Harness {
       locale: () => 'de',
       platform: 'android',
       openLinksByDefault: openLinksByDefault,
+      clock: () => now,
     );
     if (install) return EYZFlowPush.install(push);
     await push.start();
@@ -641,6 +646,232 @@ void main() {
 
       expect(opens.single.source, EYZFlowPushOpenSource.foreground);
       await sub.cancel();
+      await push.dispose();
+    });
+  });
+
+  group('opens', () {
+    EYZFlowPushMessage campaignPush(String id) => EYZFlowPushMessage(
+      messageId: 'm-$id',
+      data: {'campaign_id': 'c-$id', 'link': 'https://x.test/$id'},
+    );
+    EYZFlowPushMessage journeyPush(String id) => EYZFlowPushMessage(
+      messageId: 'j-$id',
+      data: {
+        'journey_id': 'journey-$id',
+        'journey_step_id': 'step-$id',
+        'link': 'https://x.test/j/$id',
+      },
+    );
+
+    test('a campaign tap is reported once with the campaign id', () async {
+      final h = Harness();
+      final push = await h.build();
+      h.messaging.opened.add(campaignPush('1'));
+      h.messaging.opened.add(campaignPush('1'));
+      await _settle();
+      await push.reportPendingOpens();
+
+      final request = h.opensSent.single;
+      expect(request.method, 'POST');
+      expect(request.url.path, '/v1/content/storefront/sf-1/push-opens');
+      expect(request.headers['Authorization'], 'Bearer viewer-token');
+      expect(request.headers['x-device-id'], 'device-1');
+      expect(_body(request), {'campaign_id': 'c-1'});
+      expect(push.debugPendingOpenCount, 0);
+      await push.dispose();
+    });
+
+    test('a journey tap sends the journey and its step', () async {
+      final h = Harness();
+      EYZFlowPushOpen? seen;
+      h.onOpen = (open) => seen = open;
+      final push = await h.build();
+      h.messaging.opened.add(journeyPush('1'));
+      await _settle();
+      await push.reportPendingOpens();
+
+      expect(_body(h.opensSent.single), {
+        'journey_id': 'journey-1',
+        'journey_step_id': 'step-1',
+      });
+      expect(seen?.campaignId, isNull);
+      expect(seen?.journeyId, 'journey-1');
+      expect(seen?.journeyStepId, 'step-1');
+      await push.dispose();
+    });
+
+    test('no campaign and no full journey pair: no call', () async {
+      final h = Harness();
+      final push = await h.build();
+      h.messaging.opened
+        ..add(
+          const EYZFlowPushMessage(
+            messageId: 'a',
+            data: {'link': 'https://x.test/'},
+          ),
+        )
+        ..add(
+          const EYZFlowPushMessage(
+            messageId: 'b',
+            data: {'journey_id': 'journey-1'},
+          ),
+        );
+      await _settle();
+      await push.reportPendingOpens();
+      expect(h.opensSent, isEmpty);
+      expect(h.openedLinks, hasLength(1));
+      await push.dispose();
+    });
+
+    test('the launch tap is reported', () async {
+      final h = Harness();
+      h.messaging.launch = campaignPush('launch');
+      final push = await h.build();
+      await _settle();
+      await push.reportPendingOpens();
+      expect(_body(h.opensSent.single), {'campaign_id': 'c-launch'});
+      await push.dispose();
+    });
+
+    test('signed out: kept, then sent after sign-in', () async {
+      final h = Harness(accessToken: null);
+      final push = await h.build();
+      h.messaging.opened.add(campaignPush('1'));
+      await _settle();
+      await push.reportPendingOpens();
+      expect(h.requests, isEmpty);
+      expect(push.debugPendingOpenCount, 1);
+      expect(h.openedLinks, hasLength(1), reason: 'the link still opens');
+
+      h.accessToken = 'viewer-token';
+      await push.reportPendingOpens();
+      expect(_body(h.opensSent.single), {'campaign_id': 'c-1'});
+      expect(push.debugPendingOpenCount, 0);
+      await push.reportPendingOpens();
+      expect(h.opensSent, hasLength(1));
+      await push.dispose();
+    });
+
+    test(
+      'a kept open survives a restart and is sent by the next run',
+      () async {
+        final h = Harness(accessToken: null);
+        final first = await h.build();
+        h.messaging.opened.add(journeyPush('1'));
+        await _settle();
+        await first.reportPendingOpens();
+        await first.dispose();
+
+        h.accessToken = 'viewer-token';
+        final second = await h.build();
+        await second.reportPendingOpens();
+        expect(_body(h.opensSent.single), {
+          'journey_id': 'journey-1',
+          'journey_step_id': 'step-1',
+        });
+        await second.dispose();
+      },
+    );
+
+    test('dropped unsent after 24 hours', () async {
+      final h = Harness(accessToken: null);
+      final push = await h.build();
+      h.messaging.opened.add(campaignPush('1'));
+      await _settle();
+      await push.reportPendingOpens();
+
+      h.now = h.now.add(const Duration(hours: 24, minutes: 1));
+      h.accessToken = 'viewer-token';
+      await push.reportPendingOpens();
+      expect(h.opensSent, isEmpty);
+      expect(push.debugPendingOpenCount, 0);
+      await push.dispose();
+    });
+
+    test('still sent just before 24 hours', () async {
+      final h = Harness(accessToken: null);
+      final push = await h.build();
+      h.messaging.opened.add(campaignPush('1'));
+      await _settle();
+      await push.reportPendingOpens();
+
+      h.now = h.now.add(const Duration(hours: 23, minutes: 59));
+      h.accessToken = 'viewer-token';
+      await push.reportPendingOpens();
+      expect(h.opensSent, hasLength(1));
+      await push.dispose();
+    });
+
+    test('a server error is retried once later, then dropped', () async {
+      var calls = 0;
+      final h = Harness(
+        respond: (request) {
+          if (request.url.path.endsWith('/push-opens')) {
+            calls++;
+            return http.Response('{"message":"down"}', 503);
+          }
+          return http.Response('{}', 200);
+        },
+      );
+      final push = await h.build();
+      h.messaging.opened.add(campaignPush('1'));
+      await _settle();
+      await push.reportPendingOpens();
+      expect(calls, 1);
+      expect(push.debugPendingOpenCount, 1);
+      expect(h.openedLinks, hasLength(1), reason: 'the link still opens');
+      expect(h.errors, isEmpty, reason: 'not reported to the app');
+
+      await push.reportPendingOpens();
+      expect(calls, 1, reason: 'not tried again at once');
+
+      h.now = h.now.add(const Duration(minutes: 2));
+      await push.reportPendingOpens();
+      expect(calls, 2);
+      expect(push.debugPendingOpenCount, 0);
+      await push.reportPendingOpens();
+      expect(calls, 2);
+      await push.dispose();
+    });
+
+    test('a 400 is dropped at once', () async {
+      final h = Harness(
+        respond: (request) =>
+            http.Response('{"code":"push_ref_required","message":"x"}', 400),
+      );
+      final push = await h.build();
+      h.messaging.opened.add(campaignPush('1'));
+      await _settle();
+      await push.reportPendingOpens();
+      expect(h.opensSent, hasLength(1));
+      expect(push.debugPendingOpenCount, 0);
+      await push.dispose();
+    });
+
+    test('a failing report does not delay the tap handler', () async {
+      final gate = Completer<http.Response>();
+      final opened = <EYZFlowPushOpen>[];
+      final h = Harness(onOpen: opened.add);
+      final push = EYZFlowPush.custom(
+        storefrontId: 'sf-1',
+        accessToken: () async => 'viewer-token',
+        api: EYZFlowPushApi(
+          storefrontId: 'sf-1',
+          accessToken: () async => 'viewer-token',
+          deviceId: () async => 'device-1',
+          client: MockClient((_) => gate.future),
+        ),
+        messaging: h.messaging,
+        onOpen: opened.add,
+        platform: 'android',
+      );
+      await push.start();
+      h.messaging.opened.add(campaignPush('1'));
+      await _settle();
+      expect(opened, hasLength(1));
+      gate.completeError(http.ClientException('offline'));
+      await push.reportPendingOpens();
       await push.dispose();
     });
   });

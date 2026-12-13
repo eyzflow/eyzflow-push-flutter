@@ -96,7 +96,10 @@ class _PushPageState extends State<PushPage> {
     }
     await _opens?.cancel();
     _opens = _push!.opens.listen((open) {
-      _say('Opened campaign ${open.campaignId} (${open.source.name})');
+      final sender = open.campaignId != null
+          ? 'campaign ${open.campaignId}'
+          : 'journey ${open.journeyId} step ${open.journeyStepId}';
+      _say('Opened $sender (${open.source.name})');
       unawaited(_push!.openLink(open.link));
     });
     final config = await _push!.config();

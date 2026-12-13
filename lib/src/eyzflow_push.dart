@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -49,6 +51,7 @@ class EYZFlowPush {
     String? Function()? locale,
     String? platform,
     bool openLinksByDefault = true,
+    DateTime Function()? clock,
   }) : _accessToken = accessToken,
        _api = api,
        _messaging = messaging,
@@ -58,6 +61,7 @@ class EYZFlowPush {
        _onError = onError,
        _locale = locale,
        _openLinksByDefault = openLinksByDefault,
+       _clock = clock ?? DateTime.now,
        platform = platform ?? _platformName() {
     _opens = StreamController<EYZFlowPushOpen>.broadcast(onListen: _flushOpens);
   }
@@ -165,6 +169,16 @@ class EYZFlowPush {
   final EYZFlowPushErrorHandler? _onError;
   final String? Function()? _locale;
   final bool _openLinksByDefault;
+  final DateTime Function() _clock;
+
+  /// How long an open waits for a signed-in viewer before it is dropped.
+  static const pendingOpenLifetime = Duration(hours: 24);
+
+  /// Attempts per open that fail on the API's side; then it is dropped.
+  static const _maxOpenAttempts = 2;
+
+  /// The least time between the failed attempt and the one more try.
+  static const _openRetryAfter = Duration(minutes: 1);
 
   late final StreamController<EYZFlowPushOpen> _opens;
   final _errors = StreamController<EYZFlowPushException>.broadcast();
@@ -176,8 +190,12 @@ class EYZFlowPush {
   String? _registeredToken;
   bool _started = false;
   bool _disposed = false;
+  List<_PendingOpen> _pendingReports = [];
+  Future<void> _reporting = Future<void>.value();
+  AppLifecycleListener? _lifecycle;
 
   String get _enabledKey => 'eyzflow.push.enabled.$storefrontId';
+  String get _pendingOpensKey => 'eyzflow.push.pendingOpens.$storefrontId';
 
   static String? _platformName() {
     if (kIsWeb) return 'web';
@@ -213,6 +231,7 @@ class EYZFlowPush {
     _started = true;
     _prefs = await _loadPrefs();
     _enabled = _prefs?.getBool(_enabledKey) ?? false;
+    _pendingReports = _loadPendingOpens();
 
     await _messaging.prepare();
     await _notifier?.init(
@@ -237,7 +256,16 @@ class EYZFlowPush {
       }
     }
 
+    try {
+      _lifecycle = AppLifecycleListener(
+        onResume: () => unawaited(reportPendingOpens()),
+      );
+    } on Object catch (error) {
+      debugPrint('[eyzflow-push] app lifecycle unavailable: $error');
+    }
+
     if (_enabled) unawaited(_resync());
+    unawaited(reportPendingOpens());
   }
 
   static Future<SharedPreferences?> _loadPrefs() async {
@@ -270,6 +298,7 @@ class EYZFlowPush {
     }
     final state = await _register(token, marketingOptIn: marketingOptIn);
     await _setEnabled(true);
+    unawaited(reportPendingOpens());
     return state;
   }
 
@@ -326,6 +355,25 @@ class EYZFlowPush {
     return _linkOpener(uri);
   }
 
+  /// Sends the notification opens that waited for a signed-in viewer. The
+  /// package calls it at start-up, after [enable], when the app comes back
+  /// to the foreground and on every tap; call it after the viewer signs in
+  /// to send them at once. Never throws.
+  ///
+  /// Opens older than [pendingOpenLifetime] are dropped unsent. An open the
+  /// API could not take is tried once more later, then dropped.
+  Future<void> reportPendingOpens() {
+    final next = _reporting.then((_) => _sendPendingOpens());
+    _reporting = next.catchError((Object error) {
+      debugPrint('[eyzflow-push] opens not reported: $error');
+    });
+    return _reporting;
+  }
+
+  /// How many opens wait to be reported to EYZFlow. For tests.
+  @visibleForTesting
+  int get debugPendingOpenCount => _pendingReports.length;
+
   /// Stops listening. [init] calls it on the previous object.
   Future<void> dispose() async {
     if (_disposed) return;
@@ -334,6 +382,8 @@ class EYZFlowPush {
       await subscription.cancel();
     }
     _subscriptions.clear();
+    _lifecycle?.dispose();
+    _lifecycle = null;
     await _opens.close();
     await _errors.close();
     _api.close();
@@ -379,6 +429,7 @@ class EYZFlowPush {
       final token = await _messaging.getToken();
       if (token == null || token.isEmpty || !_enabled) return;
       await _register(token);
+      unawaited(reportPendingOpens());
     } on EYZFlowPushNotSignedInException {
       // Nobody signed in: nothing to register until the app calls enable.
     } on EYZFlowPushException catch (error) {
@@ -441,9 +492,115 @@ class EYZFlowPush {
         if (_disposed) return;
         _launchRouted = true;
         unawaited(_route(open));
+        unawaited(_reportOpen(open));
       });
     } else {
       unawaited(_route(open));
+      unawaited(_reportOpen(open));
+    }
+  }
+
+  /// Keeps the open until a signed-in viewer can report it, then reports
+  /// it. Never throws and never delays the tap's routing.
+  Future<void> _reportOpen(EYZFlowPushOpen open) async {
+    try {
+      if (!open.hasSender) return;
+      final pending = _PendingOpen.of(open, _clock());
+      _pendingReports
+        ..removeWhere((entry) => entry.sameSender(pending))
+        ..add(pending);
+      await _savePendingOpens();
+      await reportPendingOpens();
+    } on Object catch (error) {
+      debugPrint('[eyzflow-push] open not reported: $error');
+    }
+  }
+
+  Future<void> _sendPendingOpens() async {
+    if (_disposed) return;
+    final now = _clock();
+    final before = _pendingReports.length;
+    _pendingReports.removeWhere(
+      (entry) => now.difference(entry.at) > pendingOpenLifetime,
+    );
+    var changed = _pendingReports.length != before;
+    try {
+      if (_pendingReports.isEmpty) return;
+      final token = (await _accessToken())?.trim();
+      if (token == null || token.isEmpty) return;
+      for (final entry in List.of(_pendingReports)) {
+        if (_disposed) return;
+        final tried = entry.triedAt;
+        if (tried != null && now.difference(tried) < _openRetryAfter) continue;
+        bool keep;
+        try {
+          await _api.reportOpen(
+            campaignId: entry.campaignId,
+            journeyId: entry.journeyId,
+            journeyStepId: entry.journeyStepId,
+          );
+          keep = false;
+        } on EYZFlowPushNotSignedInException {
+          // Signed out in the meantime: keep the rest for the next viewer
+          // session.
+          return;
+        } on Object catch (error) {
+          entry
+            ..attempts += 1
+            ..triedAt = now;
+          keep = _retryable(error) && entry.attempts < _maxOpenAttempts;
+          debugPrint(
+            '[eyzflow-push] open not reported'
+            '${keep ? ', trying once more later' : ''}: $error',
+          );
+        }
+        if (!keep) _pendingReports.remove(entry);
+        changed = true;
+      }
+    } finally {
+      if (changed) await _savePendingOpens();
+    }
+  }
+
+  /// Network errors, server errors and the answers that may pass are worth
+  /// one more try; any other 4xx (a bad push reference) is not.
+  static bool _retryable(Object error) {
+    if (error is EYZFlowPushNetworkException) return true;
+    if (error is EYZFlowPushAuthException) return true;
+    if (error is EYZFlowPushApiException) {
+      final status = error.statusCode;
+      return status == null || status >= 500 || status == 408 || status == 429;
+    }
+    return error is! ArgumentError;
+  }
+
+  List<_PendingOpen> _loadPendingOpens() {
+    try {
+      final raw = _prefs?.getString(_pendingOpensKey);
+      if (raw == null || raw.isEmpty) return [];
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return [];
+      return [for (final item in decoded) ?_PendingOpen.fromJson(item)];
+    } on Object catch (error) {
+      debugPrint('[eyzflow-push] pending opens unreadable: $error');
+      return [];
+    }
+  }
+
+  Future<void> _savePendingOpens() async {
+    final prefs = _prefs;
+    if (prefs == null) return;
+    try {
+      if (_pendingReports.isEmpty) {
+        await prefs.remove(_pendingOpensKey);
+      } else {
+        await prefs.setString(
+          _pendingOpensKey,
+          jsonEncode([for (final entry in _pendingReports) entry.toJson()]),
+        );
+      }
+    } on Object catch (error) {
+      debugPrint('[eyzflow-push] pending opens not saved: $error');
     }
   }
 
@@ -466,4 +623,77 @@ class EYZFlowPush {
     // After the listener is attached: the stream delivers asynchronously.
     pending.forEach(_opens.add);
   }
+}
+
+/// A tap on a campaign or journey push, not yet reported to EYZFlow.
+final class _PendingOpen {
+  _PendingOpen({
+    required this.at,
+    this.campaignId,
+    this.journeyId,
+    this.journeyStepId,
+    this.attempts = 0,
+    this.triedAt,
+  });
+
+  factory _PendingOpen.of(EYZFlowPushOpen open, DateTime at) {
+    final campaignId = open.campaignId;
+    return campaignId != null
+        ? _PendingOpen(at: at, campaignId: campaignId)
+        : _PendingOpen(
+            at: at,
+            journeyId: open.journeyId,
+            journeyStepId: open.journeyStepId,
+          );
+  }
+
+  static _PendingOpen? fromJson(Object? json) {
+    if (json is! Map) return null;
+    final at = json['at'];
+    if (at is! int) return null;
+    String? text(String key) {
+      final value = json[key];
+      return value is String && value.isNotEmpty ? value : null;
+    }
+
+    final attempts = json['attempts'];
+    final triedAt = json['tried_at'];
+    final entry = _PendingOpen(
+      at: DateTime.fromMillisecondsSinceEpoch(at),
+      campaignId: text('campaign_id'),
+      journeyId: text('journey_id'),
+      journeyStepId: text('journey_step_id'),
+      attempts: attempts is int ? attempts : 0,
+      triedAt: triedAt is int
+          ? DateTime.fromMillisecondsSinceEpoch(triedAt)
+          : null,
+    );
+    final valid =
+        entry.campaignId != null ||
+        (entry.journeyId != null && entry.journeyStepId != null);
+    return valid ? entry : null;
+  }
+
+  final DateTime at;
+  final String? campaignId;
+  final String? journeyId;
+  final String? journeyStepId;
+  int attempts;
+
+  /// When the last failed attempt was made.
+  DateTime? triedAt;
+
+  bool sameSender(_PendingOpen other) =>
+      other.campaignId == campaignId &&
+      other.journeyId == journeyId &&
+      other.journeyStepId == journeyStepId;
+
+  Map<String, Object> toJson() => {
+    'at': at.millisecondsSinceEpoch,
+    'campaign_id': ?campaignId,
+    'journey_id': ?journeyId,
+    'journey_step_id': ?journeyStepId,
+    'attempts': attempts,
+    'tried_at': ?triedAt?.millisecondsSinceEpoch,
+  };
 }

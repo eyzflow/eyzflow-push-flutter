@@ -117,6 +117,42 @@ class EYZFlowPushApi {
     await _send(() => _client.delete(_uri('push-token'), headers: headers));
   }
 
+  /// `POST .../push-opens`: the viewer opened a push, so the campaign or
+  /// journey that sent it gets credit for what the viewer buys next. Pass
+  /// [campaignId] for a campaign push, or [journeyId] and [journeyStepId]
+  /// for a journey push; with a campaign id the journey ids are not sent.
+  /// Safe to repeat: a repeat only moves the last-opened time.
+  ///
+  /// Throws [ArgumentError] when neither a campaign id nor both journey ids
+  /// are given; no request is made then.
+  Future<void> reportOpen({
+    String? campaignId,
+    String? journeyId,
+    String? journeyStepId,
+  }) async {
+    final Map<String, String> body;
+    if (campaignId != null && campaignId.isNotEmpty) {
+      body = {'campaign_id': campaignId};
+    } else if (journeyId != null &&
+        journeyId.isNotEmpty &&
+        journeyStepId != null &&
+        journeyStepId.isNotEmpty) {
+      body = {'journey_id': journeyId, 'journey_step_id': journeyStepId};
+    } else {
+      throw ArgumentError(
+        'Pass a campaign id, or a journey id and a journey step id.',
+      );
+    }
+    final headers = await _viewerHeaders(json: true);
+    await _send(
+      () => _client.post(
+        _uri('push-opens'),
+        headers: headers,
+        body: jsonEncode(body),
+      ),
+    );
+  }
+
   /// Closes the HTTP client when this object made it.
   void close() {
     if (_ownsClient) _client.close();
